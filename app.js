@@ -2235,7 +2235,7 @@ function demoAmbient(dt) {
   if (r < 0.7) {
     const sol = 0.1 + Math.random() * 1.4;
     // pre-launch demo hovers around ~$4K (never drifts up toward $12K)
-    setTargetMc(clamp(state.targetMc * (1 + 0.015 + Math.random() * 0.03), MIN_MC, 4800));
+    setTargetMc(clamp(state.targetMc * (1 + 0.015 + Math.random() * 0.03), MIN_MC, 4040));
     triggerBuy({ sol });
   } else {
     setTargetMc(clamp(state.targetMc * 0.975, MIN_MC, MAX_MC));

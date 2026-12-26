@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: usegrow-fun
+    runtime: static
+    repo: https://github.com/walletprediction/usegrow-fun
+    branch: main
+    buildCommand: echo ready
+    staticPublishPath: .
+    autoDeployTrigger: commit
+    domains:
+      - usegrow.fun
+      - www.usegrow.fun
