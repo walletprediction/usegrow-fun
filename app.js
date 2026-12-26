@@ -358,7 +358,7 @@ function drawBarbershop() {
   drawBarberPole();
 
   // barber chair behind the guy
-  drawChair();
+  // old chair removed
 }
 
 function drawMirror(x, y, w, h) {
@@ -478,6 +478,98 @@ function drawBarberPole() {
   ctx.beginPath(); ctx.ellipse(x, top + 12, 14, 12, 0, 0, Math.PI * 2); ctx.fill();
   rr(ctx, x - 32, top + h - 30, 64, 12, 4); ctx.fill();
   ctx.restore();
+}
+
+
+/* ---------- PFP meme guy (exact cutout from grow_pfp.png) ---------- */
+const guyTopImg = new Image();
+const guyLowerImg = new Image();
+const guyFullImg = new Image();
+const beardMidImg = new Image();
+const seamImg = new Image();
+let guyReady = false;
+let guyLoaded = 0;
+function markGuy() { guyLoaded++; if (guyLoaded >= 5) guyReady = true; }
+[guyTopImg, guyLowerImg, guyFullImg, beardMidImg, seamImg].forEach(im => { im.onload = markGuy; });
+guyTopImg.src = 'guy_top.webp';
+guyLowerImg.src = 'guy_lower.webp';
+guyFullImg.src = 'guy_full.webp';
+beardMidImg.src = 'beard_mid_lossless.webp';
+seamImg.src = 'seam_patches.webp';
+
+const GUY_SCALE = 0.46;
+const CROP_X = 70;
+const CROP_Y = 0;
+const SRC_CX = 512;
+const SRC_CHIN = 700;
+const SRC_CUT = 626;
+const LOWER_H = 398;
+const MID_H = 5564; // 107 * STEP, so repeats stay periodic
+const STEP = 52;
+const OV = 28;
+const PATCH_X0 = 70;
+const PATCH_W = 900;
+const BASE_LEN = LOWER_H - (SRC_CHIN - SRC_CUT);
+
+function guyX(sx) { return (sx - SRC_CX) * GUY_SCALE; }
+function guyY(sy) { return (sy - SRC_CHIN) * GUY_SCALE; }
+function memeExtra() { return Math.max(0, state.len - BASE_LEN * GUY_SCALE); }
+function memeTip() { return guyY(SRC_CUT) + LOWER_H * GUY_SCALE + memeExtra(); }
+
+let guyLayer = null;
+function drawMemeCharacter(bounce) {
+  if (!guyReady) return;
+  const extraSrc = Math.max(0, state.len - BASE_LEN * GUY_SCALE) / GUY_SCALE;
+  const dpr = DPR || 1;
+  if (!guyLayer) guyLayer = document.createElement('canvas');
+  const lw = Math.ceil(W * dpr), lh = Math.ceil(H * dpr);
+  if (guyLayer.width !== lw || guyLayer.height !== lh) { guyLayer.width = lw; guyLayer.height = lh; }
+  const g = guyLayer.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, lw, lh);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.translate(cx, sy(0));
+  const squash = 1 + bounce * 0.035;
+  g.translate(0, -bounce * 6);
+  g.scale(squash, 2 - squash);
+
+  const ox = guyX(CROP_X);
+  const iw = guyTopImg.width * GUY_SCALE;
+  if (extraSrc < 1) {
+    g.drawImage(guyFullImg, ox, guyY(CROP_Y), iw, guyFullImg.height * GUY_SCALE);
+  } else {
+    const cutY = guyY(SRC_CUT);
+    g.drawImage(guyTopImg, ox, guyY(CROP_Y), iw, guyTopImg.height * GUY_SCALE);
+    // periodic middle
+    const midW = beardMidImg.width * GUY_SCALE;
+    const midDrawH = MID_H * GUY_SCALE;
+    const midX = ox;
+    let drawn = 0;
+    while (drawn < extraSrc - 0.5) {
+      const take = Math.min(MID_H, extraSrc - drawn);
+      g.drawImage(
+        beardMidImg,
+        0, 0, beardMidImg.width, take,
+        midX, cutY + drawn * GUY_SCALE, midW, take * GUY_SCALE + 0.6
+      );
+      drawn += MID_H;
+    }
+    const lowerTop = cutY + extraSrc * GUY_SCALE;
+    g.drawImage(guyLowerImg, ox, lowerTop, iw, LOWER_H * GUY_SCALE);
+
+    // seam patch so the join is invisible at every fractional length
+    let p = Math.round(extraSrc) % STEP;
+    if (p === 0 && extraSrc >= STEP - 0.5) p = 0;
+    const joinSrc = SRC_CUT + extraSrc;
+    const patchY = lowerTop - OV * GUY_SCALE;
+    g.drawImage(
+      seamImg,
+      0, p * OV, PATCH_W, OV,
+      guyX(PATCH_X0), patchY, PATCH_W * GUY_SCALE, OV * GUY_SCALE
+    );
+  }
+
+  ctx.drawImage(guyLayer, 0, 0, W, H);
 }
 
 function drawChair() {
@@ -1843,10 +1935,8 @@ function render() {
   const centerWorld = state.cam + (H * 0.5 - chinAnchorY());
   el.stage.classList.toggle("night", sceneDarkness(centerWorld) > 0.45);
 
-  drawBody();
-  drawBeard(state.len, state.mc);
-  drawChain();
-  drawHead();
+  drawMemeCharacter(state.bounce || 0);
+  // old drawn character replaced by the PFP meme guy
 
   // confetti (world anchored near head)
   for (const p of state.confetti) {
