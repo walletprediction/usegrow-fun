@@ -6,8 +6,8 @@ const TOKEN_CONFIG = {
   xHandle: "@usegrowfun",
   xUrl: "https://x.com/usegrowfun",
   domain: "usegrow.fun",
-  ca: "",                 // contract address / mint — empty until launch
-  liveMode: false,        // false = demo preview + simulator; true = live MC drives the beard
+  ca: "zyGC7a6SQe52tqePFwmrPhGSTArnNWkksWtLM1dpump", // live contract address / mint
+  liveMode: true,         // false = demo preview + simulator; true = live MC drives the beard
   demoStartMc: 4000,      // hero MC while in demo (pre-launch shows ~$4K)
   demoAmbient: true,      // gentle demo buys/sells so the preview feels alive
   pollIntervalMs: 2000,
@@ -153,8 +153,10 @@ function unlockAudio() {
   syncSoundIcon();
 }
 function syncSoundIcon() {
-  el.icoMuted.hidden = sound.enabled;
-  el.icoSound.hidden = !sound.enabled;
+  // one speaker glyph; swap the waves / mute cross inside it (SVG .hidden does not reflect the attribute)
+  const off = document.getElementById("spk-off"), on = document.getElementById("spk-on");
+  if (off) off.style.display = sound.enabled ? "none" : "";
+  if (on) on.style.display = sound.enabled ? "" : "none";
 }
 function tone(freq, dur, type = "sine", gain = 0.2, slideTo = null, delay = 0) {
   if (!sound.enabled || !sound.ctx) return;
@@ -2106,7 +2108,7 @@ function applyConfig() {
   el.brand.textContent = TOKEN_CONFIG.name;
   el.ticker.textContent = TOKEN_CONFIG.ticker;
   el.simTicker.textContent = TOKEN_CONFIG.ticker;
-  document.title = TOKEN_CONFIG.name + " (" + TOKEN_CONFIG.ticker + ") — Every buy grows the beard. Every sell brings the shears.";
+  document.title = TOKEN_CONFIG.name + " (" + TOKEN_CONFIG.ticker + "), Every buy grows the beard. Every sell brings the shears.";
   const ca = String(TOKEN_CONFIG.ca || "").trim();
   el.caText.textContent = ca ? (ca.length > 10 ? ca.slice(0, 4) + "…" + ca.slice(-4) : ca) : "pending";
   if (TOKEN_CONFIG.xHandle) el.xHandle.textContent = TOKEN_CONFIG.xHandle;
@@ -2199,7 +2201,7 @@ el.btnSound.addEventListener("click", (e) => {
 });
 
 // ===================== LIVE SOLANA FEED =====================
-const liveFeed = { solUsd: 0, ws: null, retryMs: 1500, seen: new Set(), wsTradesSincePoll: 0 };
+const liveFeed = { solUsd: 0, ws: null, retryMs: 1500, seen: new Set(), wsTradesSincePoll: 0, pool: null, tradesPrimed: false };
 let lastLiveMc = null;
 let lastPolledMC = null;
 
@@ -2255,28 +2257,60 @@ function onLiveTrade(msg) {
   }
 }
 
-function connectTradeSocket() {
-  if (!isLive() || typeof WebSocket === "undefined") return;
-  let ws;
-  try { ws = new WebSocket("wss://pumpportal.fun/api/data"); } catch (_) { setTimeout(connectTradeSocket, liveFeed.retryMs); return; }
-  liveFeed.ws = ws;
-  ws.addEventListener("open", () => {
-    liveFeed.retryMs = 1500;
-    try { ws.send(JSON.stringify({ method: "subscribeTokenTrade", keys: [String(TOKEN_CONFIG.ca).trim()] })); } catch (_) {}
-  });
-  ws.addEventListener("message", (ev) => {
-    let msg; try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ""); } catch (_) { return; }
-    if (Array.isArray(msg)) msg.forEach(onLiveTrade); else onLiveTrade(msg);
-  });
-  const retry = () => {
-    if (liveFeed.ws !== ws) return;
-    liveFeed.ws = null;
-    const wait = liveFeed.retryMs;
-    liveFeed.retryMs = Math.min(15000, liveFeed.retryMs * 1.6);
-    setTimeout(connectTradeSocket, wait);
-  };
-  ws.addEventListener("close", retry);
-  ws.addEventListener("error", () => { try { ws.close(); } catch (_) {} });
+// Trades come from GeckoTerminal pool trades (pool found via DexScreener pair or GeckoTerminal search). No websocket.
+async function findLivePool() {
+  if (liveFeed.pool) return liveFeed.pool;
+  const ca = encodeURIComponent(String(TOKEN_CONFIG.ca).trim());
+  try {
+    const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + ca);
+    if (r.ok) {
+      const d = await r.json();
+      const pairs = Array.isArray(d?.pairs) ? d.pairs.filter((x) => x?.chainId === "solana" && x?.pairAddress).sort((a, b) => (b?.liquidity?.usd || 0) - (a?.liquidity?.usd || 0)) : [];
+      if (pairs[0]) { liveFeed.pool = pairs[0].pairAddress; return liveFeed.pool; }
+    }
+  } catch (_) {}
+  try {
+    const r = await fetch("https://api.geckoterminal.com/api/v2/search/pools?query=" + ca + "&network=solana");
+    if (r.ok) {
+      const d = await r.json();
+      const pools = Array.isArray(d?.data) ? d.data : [];
+      const addr = pools[0]?.attributes?.address;
+      if (addr) { liveFeed.pool = addr; return addr; }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function pollLiveTrades() {
+  if (!isLive()) return;
+  const pool = await findLivePool();
+  if (!pool) return;
+  let trades = [];
+  try {
+    const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + encodeURIComponent(pool) + "/trades");
+    if (!r.ok) return;
+    const d = await r.json();
+    trades = Array.isArray(d?.data) ? d.data : [];
+  } catch (_) { return; }
+  const rows = trades.map((t) => t?.attributes || {}).filter((a) => a.tx_hash).sort((a, b) => Date.parse(a.block_timestamp || 0) - Date.parse(b.block_timestamp || 0));
+  const first = !liveFeed.tradesPrimed;
+  liveFeed.tradesPrimed = true;
+  const cutoff = Date.now() - 20000;
+  for (const a of rows) {
+    const id = String(a.tx_hash);
+    if (liveFeed.seen.has(id)) continue;
+    liveFeed.seen.add(id);
+    if (liveFeed.seen.size > 600) liveFeed.seen.delete(liveFeed.seen.values().next().value);
+    if (first && !(Date.parse(a.block_timestamp || 0) > cutoff)) continue;
+    const side = String(a.kind || "").toLowerCase() === "sell" ? "sell" : "buy";
+    const usd = Number(a.volume_in_usd);
+    const sol = Number.isFinite(usd) && liveFeed.solUsd > 0 ? usd / liveFeed.solUsd : null;
+    const wallet = a.tx_from_address ? shortWallet(a.tx_from_address) : "anon";
+    liveFeed.wsTradesSincePoll += 1;
+    if (state.simOverride) { pushFeed(side, wallet, sol); continue; }
+    if (side === "buy") triggerBuy({ sol: sol ?? 0.5, wallet, whale: (sol ?? 0) >= 3 });
+    else triggerSell({ sol: sol ?? 0.4, wallet, dump: (sol ?? 0) >= 3 });
+  }
 }
 
 async function pollLiveMc() {
@@ -2302,6 +2336,20 @@ async function pollLiveMc() {
       }
     } catch (_) {}
   }
+  if (!fetched) {
+    try {
+      const pool = await findLivePool();
+      if (pool) {
+        const r = await fetch("https://api.geckoterminal.com/api/v2/networks/solana/pools/" + encodeURIComponent(pool));
+        if (r.ok) {
+          const d = await r.json();
+          const at = d?.data?.attributes || {};
+          const val = Number(at.market_cap_usd || at.fdv_usd);
+          if (Number.isFinite(val) && val > 0) fetched = val;
+        }
+      }
+    } catch (_) {}
+  }
   if (fetched) { lastPolledMC = fetched; applyLiveMc(fetched, "poll"); }
 }
 
@@ -2309,9 +2357,10 @@ function startLiveFeed() {
   if (!isLive()) return;
   refreshSolPrice();
   setInterval(refreshSolPrice, 20000);
-  connectTradeSocket();
   pollLiveMc();
   setInterval(pollLiveMc, TOKEN_CONFIG.pollIntervalMs || 2000);
+  pollLiveTrades();
+  setInterval(pollLiveTrades, 2500);
 }
 
 // ===================== DEMO AMBIENT =====================
