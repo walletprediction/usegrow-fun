@@ -2205,19 +2205,36 @@ const liveFeed = { solUsd: 0, ws: null, retryMs: 1500, seen: new Set(), wsTrades
 let lastLiveMc = null;
 let lastPolledMC = null;
 
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 async function refreshSolPrice() {
+  let p = NaN;
   try {
     const r = await fetch("https://lite-api.jup.ag/price/v3?ids=" + SOL_MINT);
-    if (!r.ok) return;
-    const d = await r.json();
-    const p = Number(d?.[SOL_MINT]?.usdPrice ?? d?.data?.[SOL_MINT]?.usdPrice);
-    if (Number.isFinite(p) && p > 0) liveFeed.solUsd = p;
+    if (r.ok) {
+      const d = await r.json();
+      p = Number(d?.[SOL_MINT]?.usdPrice ?? d?.data?.[SOL_MINT]?.usdPrice);
+    }
   } catch (_) {}
+  if (!(Number.isFinite(p) && p > 0)) {
+    // fallback: DexScreener SOL/USDC pair
+    try {
+      const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + SOL_MINT);
+      if (r.ok) {
+        const d = await r.json();
+        const pairs = Array.isArray(d?.pairs) ? d.pairs.filter((x) => x?.chainId === "solana" && x?.baseToken?.address === SOL_MINT) : [];
+        const usdc = pairs.filter((x) => x?.quoteToken?.address === USDC_MINT);
+        const best = (usdc.length ? usdc : pairs).sort((a, b) => (b?.liquidity?.usd || 0) - (a?.liquidity?.usd || 0))[0];
+        p = Number(best?.priceUsd);
+      }
+    } catch (_) {}
+  }
+  if (Number.isFinite(p) && p > 0) liveFeed.solUsd = p;
 }
 function shortWallet(w) { const s = String(w || ""); return s.length > 8 ? s.slice(0, 4) + "…" + s.slice(-2) : s; }
 
 function applyLiveMc(mcUsd, source) {
   if (!Number.isFinite(mcUsd) || mcUsd <= 0) return;
+  if (source === "ws") liveFeed.lastStreamMcAt = Date.now();
   lastLiveMc = mcUsd;
   if (state.simOverride) return;
   const prev = state.targetMc;
@@ -2260,15 +2277,21 @@ function onLiveTrade(msg) {
 // Trades come from GeckoTerminal pool trades (pool found via DexScreener pair or GeckoTerminal search). No websocket.
 async function findLivePool() {
   if (liveFeed.pool) return liveFeed.pool;
+  // back off after a miss so a not-yet-indexed mint doesn't hammer (and 429) the indexers every poll
+  if (liveFeed.poolMissAt && Date.now() - liveFeed.poolMissAt < 15000) return null;
   const ca = encodeURIComponent(String(TOKEN_CONFIG.ca).trim());
+  let dexAnswered = false;
   try {
     const r = await fetch("https://api.dexscreener.com/latest/dex/tokens/" + ca);
     if (r.ok) {
       const d = await r.json();
+      dexAnswered = true;
       const pairs = Array.isArray(d?.pairs) ? d.pairs.filter((x) => x?.chainId === "solana" && x?.pairAddress).sort((a, b) => (b?.liquidity?.usd || 0) - (a?.liquidity?.usd || 0)) : [];
       if (pairs[0]) { liveFeed.pool = pairs[0].pairAddress; return liveFeed.pool; }
     }
   } catch (_) {}
+  // DexScreener answered and knows no pool yet (pre-launch / just launched on the curve): nothing to find.
+  if (dexAnswered) { liveFeed.poolMissAt = Date.now(); return null; }
   try {
     const r = await fetch("https://api.geckoterminal.com/api/v2/search/pools?query=" + ca + "&network=solana");
     if (r.ok) {
@@ -2278,6 +2301,7 @@ async function findLivePool() {
       if (addr) { liveFeed.pool = addr; return addr; }
     }
   } catch (_) {}
+  liveFeed.poolMissAt = Date.now();
   return null;
 }
 
@@ -2350,17 +2374,173 @@ async function pollLiveMc() {
       }
     } catch (_) {}
   }
-  if (fetched) { lastPolledMC = fetched; applyLiveMc(fetched, "poll"); }
+  if (fetched) {
+    lastPolledMC = fetched;
+    if (liveFeed.lastStreamMcAt && Date.now() - liveFeed.lastStreamMcAt < 10000) return;
+    applyLiveMc(fetched, "poll");
+  }
+}
+
+// Real-time pump.fun trades via PumpPortal websocket: delivers the initial create (dev) buy
+// and every buy/sell for this mint the moment it lands, before DexScreener/Gecko index it.
+function schedulePumpPortalReconnect() {
+  if (liveFeed.reconnectTimer) return;
+  const wait = liveFeed.retryMs || 1500;
+  liveFeed.retryMs = Math.min(15000, Math.round(wait * 2));
+  liveFeed.reconnectTimer = setTimeout(() => { liveFeed.reconnectTimer = null; connectPumpPortalWs(); }, wait);
+}
+
+function connectPumpPortalWs() {
+  if (!isLive()) return;
+  if (typeof WebSocket === "undefined") return;
+  if (liveFeed.ws && (liveFeed.ws.readyState === WebSocket.OPEN || liveFeed.ws.readyState === WebSocket.CONNECTING)) return;
+  let ws;
+  try {
+    ws = new WebSocket("wss://pumpportal.fun/api/data");
+  } catch (_) {
+    schedulePumpPortalReconnect();
+    return;
+  }
+  liveFeed.ws = ws;
+  ws.addEventListener("open", () => {
+    if (liveFeed.ws !== ws) return;
+    liveFeed.retryMs = 1500;
+    liveFeed.wsOpen = true;
+    try {
+      ws.send(JSON.stringify({ method: "subscribeTokenTrade", keys: [String(TOKEN_CONFIG.ca).trim()] }));
+    } catch (_) {}
+  });
+  ws.addEventListener("message", (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(typeof ev.data === "string" ? ev.data : "");
+    } catch (_) { return; }
+    if (Array.isArray(msg)) { msg.forEach((m) => { try { onLiveTrade(m); } catch (_) {} }); return; }
+    try { onLiveTrade(msg); } catch (_) {}
+  });
+  ws.addEventListener("error", () => { try { ws.close(); } catch (_) {} });
+  ws.addEventListener("close", () => {
+    if (liveFeed.ws !== ws) return;
+    liveFeed.ws = null;
+    liveFeed.wsOpen = false;
+    schedulePumpPortalReconnect();
+  });
+}
+
+// ---- Free real-time fallback: Solana logsSubscribe on the mint ----
+// PumpPortal now requires a funded API key for subscribeTokenTrade (metered), so without a key it
+// answers with an error and never streams trades. Public Solana RPC websockets push every confirmed
+// transaction that mentions the mint within ~1s, and pump.fun embeds its TradeEvent (mint, SOL amount,
+// buy/sell, trader, bonding-curve reserves) as a "Program data:" log, so we decode the trade right
+// out of the notification and feed it to onLiveTrade() in the same shape PumpPortal uses.
+const CHAIN_WS_URLS = ["wss://solana-rpc.publicnode.com", "wss://api.mainnet-beta.solana.com"];
+const PUMP_TRADE_EVENT_DISC = [189, 219, 127, 211, 78, 230, 97, 238]; // bddb7fd34ee661ee
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function b58encode(bytes) {
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let out = "";
+  while (n > 0n) { out = B58_ALPHABET[Number(n % 58n)] + out; n /= 58n; }
+  for (const b of bytes) { if (b === 0) out = "1" + out; else break; }
+  return out;
+}
+
+function decodePumpTradeEvent(b64, signature) {
+  let bin;
+  try { bin = atob(b64); } catch (_) { return null; }
+  if (bin.length < 129) return null;
+  const buf = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+  for (let i = 0; i < 8; i++) if (buf[i] !== PUMP_TRADE_EVENT_DISC[i]) return null;
+  const dv = new DataView(buf.buffer);
+  const mint = b58encode(buf.subarray(8, 40));
+  const solAmount = Number(dv.getBigUint64(40, true)) / 1e9;
+  const tokenAmount = Number(dv.getBigUint64(48, true)) / 1e6;
+  const isBuy = buf[56] === 1;
+  const user = b58encode(buf.subarray(57, 89));
+  const vSol = Number(dv.getBigUint64(97, true));
+  const vTok = Number(dv.getBigUint64(105, true));
+  const marketCapSol = vTok > 0 ? (vSol / vTok) * 1e6 : null;
+  return {
+    signature, mint, traderPublicKey: user, txType: isBuy ? "buy" : "sell",
+    solAmount, tokenAmount, marketCapSol, source: "chain",
+  };
+}
+
+function onChainLogs(value) {
+  if (!value || value.err) return;
+  const logs = Array.isArray(value.logs) ? value.logs : [];
+  const mint = String(TOKEN_CONFIG.ca || "").trim();
+  for (const line of logs) {
+    if (typeof line !== "string" || !line.startsWith("Program data: ")) continue;
+    const ev = decodePumpTradeEvent(line.slice(14).trim(), value.signature ? String(value.signature) : null);
+    if (!ev || ev.mint !== mint) continue;
+    liveFeed.chainTrades = (liveFeed.chainTrades || 0) + 1;
+    onLiveTrade(ev);
+  }
+}
+
+function scheduleChainReconnect() {
+  if (liveFeed.chainReconnectTimer) return;
+  const wait = liveFeed.chainRetryMs || 1500;
+  liveFeed.chainRetryMs = Math.min(15000, Math.round(wait * 2));
+  liveFeed.chainReconnectTimer = setTimeout(() => { liveFeed.chainReconnectTimer = null; connectChainLogsWs(); }, wait);
+}
+
+function connectChainLogsWs() {
+  if (!isLive() || typeof WebSocket === "undefined") return;
+  if (liveFeed.chainWs && (liveFeed.chainWs.readyState === WebSocket.OPEN || liveFeed.chainWs.readyState === WebSocket.CONNECTING)) return;
+  const idx = liveFeed.chainUrlIdx || 0;
+  const url = CHAIN_WS_URLS[idx % CHAIN_WS_URLS.length];
+  let ws;
+  try { ws = new WebSocket(url); } catch (_) { liveFeed.chainUrlIdx = idx + 1; scheduleChainReconnect(); return; }
+  liveFeed.chainWs = ws;
+  let opened = false;
+  ws.addEventListener("open", () => {
+    if (liveFeed.chainWs !== ws) return;
+    opened = true;
+    liveFeed.chainRetryMs = 1500;
+    try {
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "logsSubscribe", params: [{ mentions: [String(TOKEN_CONFIG.ca).trim()] }, { commitment: "confirmed" }] }));
+    } catch (_) {}
+  });
+  ws.addEventListener("message", (ev) => {
+    let msg;
+    try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ""); } catch (_) { return; }
+    if (msg && msg.id === 1) {
+      if (msg.error) { liveFeed.chainUrlIdx = idx + 1; try { ws.close(); } catch (_) {} }
+      else liveFeed.chainSubId = msg.result;
+      return;
+    }
+    if (msg && msg.method === "logsNotification") {
+      try { onChainLogs(msg.params && msg.params.result && msg.params.result.value); } catch (_) {}
+    }
+  });
+  ws.addEventListener("error", () => { try { ws.close(); } catch (_) {} });
+  ws.addEventListener("close", () => {
+    if (liveFeed.chainWs !== ws) return;
+    liveFeed.chainWs = null;
+    liveFeed.chainSubId = null;
+    if (!opened) liveFeed.chainUrlIdx = idx + 1; // try the other public RPC next time
+    scheduleChainReconnect();
+  });
 }
 
 function startLiveFeed() {
   if (!isLive()) return;
   refreshSolPrice();
   setInterval(refreshSolPrice, 20000);
+  connectPumpPortalWs();
+  connectChainLogsWs();
+  // fallbacks for post-graduation / websocket outages
   pollLiveMc();
   setInterval(pollLiveMc, TOKEN_CONFIG.pollIntervalMs || 2000);
   pollLiveTrades();
   setInterval(pollLiveTrades, 2500);
+  // if the tab was asleep / offline, reconnect promptly when it comes back
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { connectPumpPortalWs(); connectChainLogsWs(); } });
+  window.addEventListener("online", () => { connectPumpPortalWs(); connectChainLogsWs(); });
 }
 
 // ===================== DEMO AMBIENT =====================
@@ -2422,4 +2602,5 @@ window.__grow = {
   dump: () => triggerSell({ sol: 8.4, dump: true }),
   freezeSnip: () => { state.shears = { t: 0.5 * 1.8, dur: 1.8, dump: false, snipped: false, sol: 0.6 }; state.shears.frozen = true; state.frozen = true; state.mood = -1; state.moodT = 99; },
   beardPxForMc, stageIndexForMc, lengthMForMc,
+  onLiveTrade, liveFeed, connectPumpPortalWs, connectChainLogsWs, decodePumpTradeEvent, refreshSolPrice,
 };
